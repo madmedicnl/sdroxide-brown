@@ -1,8 +1,8 @@
 ﻿# TODO â€” SDR Oxide Brown
 
-Working queue. Rules in AGENTS.md. Last updated 2026-11-14.
+Working queue. Rules in AGENTS.md. Last updated 2026-12-08.
 
-State: main at crate 2.3.0, PROTO_VERSION 302 (0x7A). Latest release v2.3.0.4.1 (pre-release). Open issues: 1 (#632); open PRs: 1 (#742, WSS certificates; measured 2026-11-14).
+State: main at crate 2.4.0, PROTO_VERSION 310 (0x82). Latest release v2.4.0 (full, 2026-12-08). Open issues: 1 (#766, libmirisdr-6 for SDRplay); open PRs: 0 (measured 2026-12-08).
 
 ## Task tracking rules
 
