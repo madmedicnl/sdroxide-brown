@@ -29,6 +29,19 @@ on:
         required: false
         default: ''
         type: string
+      # Keep the nightly's other assets and only fill in what this run built,
+      # instead of replacing the nightly with this run's set. A nightly normally
+      # replaces its assets so that it is really last night's build; a
+      # *supplement* is the other case — a second pass that adds the builds the
+      # usual nightly leaves out (the SoapySDR pair a Pluto or a HackRF needs)
+      # to a nightly that has already published. Without this the second pass
+      # deletes the first pass's assets and the nightly ends up holding only the
+      # files the supplement built. Only meaningful for a `nightly` build.
+      supplement:
+        description: 'A nightly pass that adds to the release instead of replacing it'
+        required: false
+        default: false
+        type: boolean
       # Instrument the aarch64 final link: a step-level deadline on the build, a
       # memory sampler running beside it, and the runner's own view of the
       # stalled process if it does stall. Inert unless asked for.
@@ -1219,6 +1232,7 @@ jobs:
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
+          SUPPLEMENT: ${{ inputs.supplement }}
         run: |
           cat > brown.md <<'EOF'
           ## SDR Oxide Brown
@@ -1306,12 +1320,21 @@ jobs:
             # same-named asset there really is the same build and the skip is
             # what makes a resumed upload cheap.
             gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$title"
-            for name in $(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-              --json assets -q '.assets[].name'); do
-              echo "replacing stale nightly asset: $name"
-              gh release delete-asset "$GITHUB_REF_NAME" "$name" \
-                --repo "$GITHUB_REPOSITORY" --yes || true
-            done
+            # ... unless this is a supplement (see the `supplement` input): a
+            # pass that exists to add the builds the usual nightly leaves out.
+            # It prunes nothing, and the upload below fills in only what is
+            # missing — so the assets already published stay, and one nightly
+            # can be built in two passes instead of only in one.
+            if [ "$SUPPLEMENT" = "true" ]; then
+              echo "supplement pass: keeping the nightly's existing assets"
+            else
+              for name in $(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+                --json assets -q '.assets[].name'); do
+                echo "replacing stale nightly asset: $name"
+                gh release delete-asset "$GITHUB_REF_NAME" "$name" \
+                  --repo "$GITHUB_REPOSITORY" --yes || true
+              done
+            fi
           fi
           # One asset at a time, with its own retries, rather than one
           # `gh release upload dist/*`: the uploads endpoint returns HTTP 500
