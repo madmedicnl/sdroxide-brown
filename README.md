@@ -328,6 +328,11 @@ module. Nothing else needs an SDR system library to *build* — `cargo build
 --release --no-default-features` works with no SoapySDR installed — though a
 **Microtelecom Perseus** needs Microtelecom's own `libperseus-sdr` at run time.
 
+The **native drivers** — RTL-SDR, RX-888, Airspy R2/Mini and HF+, HackRF,
+HydraSDR, and PlutoSDR over the network — link none of that: pure Rust over USB
+(or the network for a Pluto), so a package manager removing librtlsdr, libusb or
+SoapySDR takes nothing from those receivers.
+
 **Native binary:**
 
 ```sh
