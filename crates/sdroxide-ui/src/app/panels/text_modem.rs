@@ -541,17 +541,24 @@ impl SdroxideApp {
         });
         ui.add_space(4.0);
 
-        // Reserve the input + button rows at the bottom; the raster gets the rest.
+        // Reserve the input + button rows at the bottom; the raster may take
+        // what is left — but no more than its own aspect asks for. Its height
+        // is the dot size times the rows ([`crate::hell::strip_height`]), square
+        // dots, so the panel's height no longer stretches the message and
+        // switching decoders no longer means resizing the panel to read Hell.
         let btn_h = 32.0;
         let input_h = 56.0;
         let gap = 5.0;
         let bottom_pad = 12.0;
-        let rx_h = if self.swl_mode() {
+        let avail_h = if self.swl_mode() {
             (content_bottom - ui.cursor().top() - bottom_pad).max(28.0)
         } else {
             (content_bottom - ui.cursor().top() - btn_h - input_h - 2.0 * gap - bottom_pad)
                 .max(28.0)
         };
+        let rx_h = crate::hell::strip_height(self.view.hell.col_px, self.view.hell.doubled)
+            .min(avail_h)
+            .max(28.0);
 
         let (rect, resp) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), rx_h),
