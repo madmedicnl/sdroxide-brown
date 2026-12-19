@@ -733,8 +733,18 @@ impl SdroxideApp {
                     cmds,
                     &tr!("textmodem-hold-what-typed-until-return-2"),
                 );
+                self.text_msg_edit_chip(ui);
             });
         });
+        super::macros::macro_row(
+            ui,
+            cmds,
+            tx_ok,
+            &my_call,
+            &self.digi_cfg_edit.my_grid,
+            &self.digi_cfg_edit.text_macros,
+            &mut self.text_tx,
+        );
         ui.add_space(bottom_pad);
     }
 
