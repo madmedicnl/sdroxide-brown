@@ -833,6 +833,17 @@ const SYNC_SLICE_HZ: f64 = 1400.0;
 /// Eight is a fade's worth of slack and still a second or two on the fast
 /// modes, against the minutes a slow mode would otherwise be drawn for.
 const FREERUN_GIVE_UP_LINES: u32 = 8;
+
+/// How many measured sync lines a free-run lock must have shown before a run
+/// of misses is treated as a fade rather than a false lock.
+///
+/// The pulse that made the free-run lock can give one measured line at most;
+/// voice or noise that merely faked a cadence has no picture behind it and
+/// still gives up after [`FREERUN_GIVE_UP_LINES`]. A real headerless picture
+/// has its sync on line after line, so once two lines have carried it the
+/// line fit bridges the fade just as it does for a header-locked picture
+/// (issue #427 and Graeme Davidson's recording, 2026-12-27).
+const FREERUN_PICTURE_HITS: u32 = 2;
 /// How far a gap between two sync pulses may be off a whole number of lines:
 /// this much for where each pulse was measured, and this fraction of the gap
 /// for the clocks — 5000 ppm, past any sound card.
@@ -1834,10 +1845,13 @@ impl SstvRx {
         // A free-run lock is a guess. If the lines after it do not carry the
         // sync it was made on, it was voice or a click, and running the mode
         // out draws noise for as long as the mode is — PD290 is nearly five
-        // minutes (issue #427). A header-locked picture is not judged here: a
-        // fade is what the fit is for, and a header is the station's word.
+        // minutes (issue #427). A lock that has measured sync on picture
+        // lines is a picture under a fade: the fit bridges it, as it does for
+        // a header-locked picture. A header-locked picture is not judged here:
+        // a fade is what the fit is for, and a header is the station's word.
         if !self.numbered
             && self.misses >= FREERUN_GIVE_UP_LINES
+            && self.sync_hits < FREERUN_PICTURE_HITS
         {
             self.give_up(out);
             return;
@@ -2816,42 +2830,36 @@ mod tests {
     /// mode says they should, the receiver goes back to hunting instead of
     /// drawing the mode out — PD290 is nearly five minutes (issue #427). A
     /// real picture's sync pulses arrive on almost every line, so this only
-    /// fires on voice or a click.
+    /// fires on voice or a click. Here the audio holds the six sync pulses
+    /// that make the lock and nothing else, so the lock has no picture
+    /// evidence and gives up.
     #[test]
     fn a_free_run_lock_that_bears_no_sync_gives_up() {
         let rate = 48_000.0;
-        let mode = SstvMode::Scottie1;
-        let (w, h) = mode.dimensions();
-        let mut rgb = vec![0u8; w as usize * h as usize * 3];
-        for yy in 0..h as usize {
-            for xx in 0..w as usize {
-                let i = (yy * w as usize + xx) * 3;
-                rgb[i] = (xx * 255 / w as usize) as u8;
-            }
-        }
-        let mut tx = SstvTx::new(mode, &rgb, w, h, rate, 0.0);
-        let mut audio = Vec::new();
-        let mut block = vec![0.0f32; 4096];
-        let mut guard = 0;
-        while !tx.done() && guard < 20_000 {
-            let n = tx.next_block(&mut block);
-            audio.extend_from_slice(&block[..n]);
-            guard += 1;
-        }
-        // Skip past the VIS so the lock is free-run, as tuning into a
-        // transmission already under way.
-        let skip = (rate * 1.1) as usize;
+        let mode = SstvMode::Robot36;
+        let (w, _) = mode.dimensions();
+        let period_s: f64 = line_segments(mode, w, 0)
+            .iter()
+            .map(|s| match s {
+                Seg::Tone { dur, .. } => *dur,
+                Seg::Scan { width, px, .. } => *width as f64 * *px,
+            })
+            .sum();
+        let period = (period_s * rate).round() as usize;
+        // The VIS header is 0.91 s; six full lines give the six sync pulses a
+        // free-run lock asks for (five links), and there is no seventh pulse
+        // for the next line. What follows is silence, not a picture.
+        let header = (rate * 0.91) as usize;
+        let all = transmission(mode, rate);
+        let mut audio = all[header..(header + 6 * period).min(all.len())].to_vec();
+        audio.extend(std::iter::repeat_n(0.0f32, period * 12));
+
         let mut rx = SstvRx::new(rate);
-        rx.set_expected(None);
+        rx.set_expected(Some(mode));
         let mut events = Vec::new();
         let mut locked = false;
         let mut gave_up = false;
-        // Feed only the first ~5 s of the picture (enough to lock, not
-        // enough to complete), then silence: a lock that was voice or a
-        // click never recovers its sync, so it gives up rather than
-        // drawing the mode out.
-        let end = (skip + (rate * 5.0) as usize).min(audio.len());
-        for chunk in audio[skip..end].chunks(4096) {
+        for chunk in audio.chunks(4096) {
             rx.process(chunk, &mut events);
             for e in events.drain(..) {
                 if let SstvEvent::ModeDetected(_) = e {
@@ -2865,22 +2873,60 @@ mod tests {
                 break;
             }
         }
-        assert!(locked, "free-run should lock first");
-        if !gave_up {
-            let silence = vec![0.0f32; (rate * 10.0) as usize];
-            for chunk in silence.chunks(4096) {
-                rx.process(chunk, &mut events);
-                for e in events.drain(..) {
-                    if let SstvEvent::GaveUp = e {
-                        gave_up = true;
-                    }
-                }
-                if gave_up {
-                    break;
+        assert!(locked, "free-run should lock on the pulse train");
+        assert!(gave_up, "a lock with no picture behind it should give up");
+    }
+
+    /// A headerless picture that has shown real sync lines survives a fade.
+    ///
+    /// Graeme Davidson's recording (2026-12-27): the picture began without a
+    /// VIS header, the decoder free-ran onto it, then a noisy patch left more
+    /// than eight lines without a confirmed sync. The lock was thrown away
+    /// and the partly drawn picture cleared, twice. Once the lock has real
+    /// sync evidence the fade is what the line fit is for, as on a
+    /// header-locked picture.
+    #[test]
+    fn a_free_run_picture_survives_a_fade() {
+        let rate = 48_000.0;
+        let mode = SstvMode::Robot36;
+        let skip = (rate * 1.1) as usize;
+        let mut audio = transmission(mode, rate);
+        let body = audio.split_off(skip.min(audio.len()));
+        let mut audio = body;
+        // 2.5 s of silence = ~16 Robot 36 lines, well past the eight-line
+        // give-up threshold, after enough lines have confirmed the lock.
+        let fade_at = (rate * 3.0) as usize;
+        let fade_len = (rate * 2.5) as usize;
+        if fade_at + fade_len < audio.len() {
+            audio[fade_at..fade_at + fade_len].fill(0.0);
+        }
+        // The free-run lock joins partway into the picture, so its rows run
+        // off the end of the transmission; give it a tail to finish on.
+        audio.extend(std::iter::repeat_n(0.0f32, (rate * 3.0) as usize));
+
+        let mut rx = SstvRx::new(rate);
+        rx.set_expected(None);
+        let mut events = Vec::new();
+        let mut detected = None;
+        let mut gave_up = false;
+        let mut complete = false;
+        let mut rows = 0;
+        for chunk in audio.chunks(4096) {
+            rx.process(chunk, &mut events);
+            for e in events.drain(..) {
+                match e {
+                    SstvEvent::ModeDetected(m) => detected = Some(m),
+                    SstvEvent::Line { .. } => rows += 1,
+                    SstvEvent::ImageComplete { .. } => complete = true,
+                    SstvEvent::GaveUp => gave_up = true,
+                    SstvEvent::FskId(_) | SstvEvent::UnsupportedMode { .. } => {}
                 }
             }
         }
-        assert!(gave_up, "a lock with no sync should give up");
+        assert_eq!(detected, Some(mode), "free-run should lock the picture");
+        assert!(!gave_up, "a fade after real sync lines is not voice or noise");
+        assert!(complete, "the picture should run to its end");
+        assert!(rows >= 200, "the fade should not cost the picture, got {rows} rows");
     }
 
     /// A whole transmission of `mode` — header, lines and all — as audio.
