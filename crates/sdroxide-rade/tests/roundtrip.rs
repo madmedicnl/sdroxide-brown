@@ -295,14 +295,20 @@ fn worker_survives_chunk_sizes_unrelated_to_nin() {
     modem.resize(modem_len + MODEM_RATE as usize / 2, 0.0);
 
     let sizes = [480usize, 1000, 137];
+    let rx_capacity = worker.rx_free();
     let mut pos = 0;
     let mut i = 0;
     while pos < modem.len() {
         let n = sizes[i % sizes.len()].min(modem.len() - pos);
         i += 1;
-        while worker.rx_free() < n {
+        // Keep at most one chunk in flight: a faster decoder than the old one
+        // can otherwise catch up with the worker's 1 s speech ring while this
+        // loop is still pushing file-paced audio, and the test loses samples
+        // it is not trying to test. Real audio arrives in real time and never
+        // catches up at all.
+        while worker.rx_free() < rx_capacity {
             worker.pop_rx(&mut speech);
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         worker.push_rx(&modem[pos..pos + n]);
         pos += n;
