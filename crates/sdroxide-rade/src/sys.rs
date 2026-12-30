@@ -8,11 +8,10 @@
 
 /// The RADE context, treated as an opaque handle.
 ///
-/// `struct rade` is fully defined in `rade_api.h` — it embeds the V1 and V2
-/// transmit and receive state inline — but we only ever hold a pointer handed
-/// back by `rade_open()`. Declaring it opaque here means nothing in Rust can
-/// depend on that layout, so a change to the C struct can't silently
-/// misinterpret its fields.
+/// `struct rade` is opaque in current `rade_api.h` (the context layout belongs
+/// to the library; older headers embedded the V1 and V2 state inline). We only
+/// ever hold a pointer handed back by `rade_open()`. Declaring it opaque here
+/// keeps Rust from depending on any layout.
 #[repr(C)]
 pub struct rade {
     _data: [u8; 0],
