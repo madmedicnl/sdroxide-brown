@@ -2,7 +2,7 @@
 name = "sdroxide-faad2"
 version.workspace = true
 edition.workspace = true
-# faad2 (`vendor/faad2`, knik0/faad2 at 2.11.2) is GPL-2.0-or-later, which
+# faad2 (`vendor/faad2`, knik0/faad2 at 2.11.4) is GPL-2.0-or-later, which
 # sits inside the workspace's GPL-3.0-or-later. Built stock, with nothing
 # patched: the HD Radio decoder's HDC-capable faad2 lives inside the libnrsc5 it
 # loads at run time, not here (issue #488).
