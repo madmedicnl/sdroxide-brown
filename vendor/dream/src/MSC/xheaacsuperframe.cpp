@@ -1,7 +1,7 @@
 #include "xheaacsuperframe.h"
 #include "../util/CRC.h"
 
-XHEAACSuperFrame::XHEAACSuperFrame():AudioSuperFrame (),numChannels(0),superFrameSize(0),payload(),borders(),frameSize()
+XHEAACSuperFrame::XHEAACSuperFrame():AudioSuperFrame (),numChannels(0),superFrameSize(0),synced(false),payload(),borders(),frameSize()
 {    
 }
 
@@ -15,6 +15,7 @@ XHEAACSuperFrame::reset()
     borders.clear();
     frameSize.clear();
     audioFrame.clear();
+    synced = false;
 }
 
 void
@@ -74,20 +75,19 @@ bool XHEAACSuperFrame::parse(CVectorEx<_BINARY>& asf)
     CCRC CRCObject;
     CRCObject.Reset(8);
     CRCObject.AddByte((frameBorderCount << 4) | bitReservoirLevel);
-    if(CRCObject.CheckCRC(asf.Separate(8))) {
-        //cerr << endl << "superframe crc ok" << endl;
-    }
-    else {
-        //cerr << endl << "superframe crc bad but will hope the frameBorderCount is OK" << endl;
+    if(!CRCObject.CheckCRC(asf.Separate(8))) {
+        /* The border count cannot be trusted, and without it the frame
+           boundaries of this and the following super frames are lost. */
+        reset();
+        return false;
     }
     // TODO handle reservoir
     unsigned bitResLevel = (bitReservoirLevel+1) * 384 * numChannels;
     (void)bitResLevel;
     /* The Header (2 bytes) and the Directory (2 bytes per frame border) both
        live inside the super frame, so a frame border count that leaves no room
-       for them cannot be right. The header CRC above is deliberately not
-       trusted, which leaves this the only check standing between a corrupt
-       4 bit field and an unsigned subtraction that wraps around. */
+       for them cannot be right. The header CRC above is checked first; this
+       is the second guard on the unsigned subtraction below. */
     if(superFrameSize < 2 + 2*frameBorderCount) {
         reset();
         return false;
@@ -97,12 +97,22 @@ bool XHEAACSuperFrame::parse(CVectorEx<_BINARY>& asf)
     //cerr << start << " bytes left from previous superframe" << endl;
     //cerr << "payload start " << start << " bit reservoir level " << bitReservoirLevel << " bitResLevel " << bitResLevel << " superframe size " << superFrameSize << " directory offset " << 8*directory_offset << " bits " << directory_offset << " bytes" << endl;
     // get the payload
-    for(size_t i=2; i<directory_offset; i++) payload.push_back(asf.Separate(8));
+    for(size_t i=2; i<directory_offset; i++) {
+        if(asf.Size() == 0) {
+            reset();
+            return false;
+        }
+        payload.push_back(asf.Separate(8));
+    }
     borders.resize(frameBorderCount);
     frameSize.resize(frameBorderCount);
     if(frameBorderCount>0) {
         // get the directory
         for(int i=int(frameBorderCount-1); i>=0; i--) {
+            if(asf.Size() == 0) {
+                reset();
+                return false;
+            }
             unsigned frameBorderIndex = asf.Separate(12);
             unsigned frameBorderCountRepeat = asf.Separate(4);
             if(frameBorderCountRepeat != frameBorderCount) {
@@ -165,6 +175,14 @@ bool XHEAACSuperFrame::parse(CVectorEx<_BINARY>& asf)
             frameSize[i] = bytes;
             //cerr << "border " << i << " is " << borders[i] << " bytes from start of payload" << endl;
         }
+    } else {
+        // frameBorderCount == 0: spans entire ASF payload or bad data in header
+        audioFrame.resize(0);
+        if(payload.size() > 64*1024) {
+            reset();
+            return false;
+        }
+        return ok;
     }
     /* The frames can only be cut out of the bytes actually buffered. A corrupt
        directory can ask for more than that, and draining the deque past its end
@@ -184,9 +202,41 @@ bool XHEAACSuperFrame::parse(CVectorEx<_BINARY>& asf)
         audioFrame[i].clear();
         audioFrame[i].reserve(frameSize[i]);
         for(unsigned b=0; b<frameSize[i]; b++) {
+            if(payload.empty()) {
+                reset();
+                return false;
+            }
             audioFrame[i].push_back(payload.front());
             payload.pop_front();
         }
+    }
+    /* After init or a loss of sync the first frame is the tail of a frame we
+       never had. An empty first frame at a zero-length border is dropped for
+       the same reason. */
+    if (!audioFrame.empty() && audioFrame[0].empty())
+        audioFrame.erase(audioFrame.begin());
+    else if (!synced && !audioFrame.empty())
+        audioFrame.erase(audioFrame.begin());
+    synced = true;
+
+    /* Audio frame content CRC (ETS 201 980 5.3.1.2): the 16 bits after the
+       USAC access unit. A frame that fails it is passed on empty, so the
+       decoder conceals it instead of trying to decode corrupted data. */
+    for (size_t f = 0; f < audioFrame.size(); f++) {
+        std::vector<uint8_t>& fr = audioFrame[f];
+        bool good = fr.size() > 2;
+        if (good) {
+            CCRC crc;
+            crc.Reset(16);
+            for (size_t k = 0; k + 2 < fr.size(); k++)
+                crc.AddByte(fr[k]);
+            const uint32_t c = crc.GetCRC();
+            good = fr[fr.size()-2] == uint8_t(c >> 8) && fr[fr.size()-1] == uint8_t(c & 0xff);
+        }
+        if (good)
+            fr.resize(fr.size() - 2);
+        else
+            fr.clear();
     }
     //cerr << "remaining payload is " << payload.size() << " bytes" << endl;
     /* What is left over is the head of an audio frame that continues in the
@@ -203,7 +253,7 @@ bool XHEAACSuperFrame::parse(CVectorEx<_BINARY>& asf)
 void
 XHEAACSuperFrame::getFrame(std::vector<uint8_t>& frame, uint8_t& crc, unsigned i)
 {
-    crc = 0; // xHE-AAC audio frames carry no CRC of their own
+    crc = 0; // the frame's own CRC was checked and stripped in parse()
     if(i>=audioFrame.size()) {
         frame.clear();
         return;

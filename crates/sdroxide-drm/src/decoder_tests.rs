@@ -26,6 +26,45 @@ fn noise(n: usize) -> Vec<i16> {
         .collect()
 }
 
+/// Dream's `CCRC` (crc.cpp): initial state all ones, reflected input order,
+/// output inverted. Only the degrees these fixtures use.
+fn drm_crc(degree: u32, bytes: &[u8]) -> u32 {
+    let mut state = !0u32;
+    let mask = 1u32 << degree;
+    let poly = match degree {
+        8 => (1 << 2) | (1 << 3) | (1 << 4),
+        16 => (1 << 5) | (1 << 12),
+        _ => unreachable!("no polynomial for CRC-{degree}"),
+    };
+    for &byte in bytes {
+        for i in (0..8).rev() {
+            state <<= 1;
+            if state & mask != 0 {
+                state |= 1;
+            }
+            if (byte >> i) & 1 != 0 {
+                state ^= 1;
+            }
+            if state & 1 != 0 {
+                state ^= poly;
+            }
+        }
+    }
+    (!state) & (mask - 1)
+}
+
+/// The xHE-AAC super frame Header's byte 0 and its fixed 8-bit CRC.
+fn xhe_header_byte0(byte0: u8) -> (u8, u8) {
+    (byte0, drm_crc(8, &[byte0]) as u8)
+}
+
+/// Write the 16-bit content CRC at the end of a frame region.
+fn xhe_seal_frame(buf: &mut [u8], start: usize, len: usize) {
+    let c = drm_crc(16, &buf[start..start + len - 2]);
+    buf[start + len - 2] = (c >> 8) as u8;
+    buf[start + len - 1] = c as u8;
+}
+
 #[test]
 fn a_decoder_starts_takes_samples_and_stops() {
     let worker = DrmWorker::new(true, false).expect("start the decoder");
@@ -263,12 +302,12 @@ fn init_superframe(kind: i32, part_a: usize, part_b: usize) {
 /// A corrupt audio super frame may not take the process down.
 ///
 /// The header a DRM audio super frame starts with is four bits of frame border
-/// count and four of bit reservoir level, followed by a CRC the parser
-/// deliberately ignores — it would rather trust a damaged count than lose the
-/// super frame. Everything after that is arithmetic on unsigned lengths the
-/// broadcast supplied, so a single flipped bit used to walk a `deque` past its
-/// end (a null block pointer, reported from a station on 13730 kHz) or index an
-/// empty frame vector.
+/// count and four of bit reservoir level, followed by a header CRC. A bad CRC
+/// is rejected before any of the length arithmetic runs, and everything after
+/// that is still arithmetic on unsigned lengths the broadcast supplied, so a
+/// single flipped bit in a header that does pass its CRC used to walk a `deque`
+/// past its end (a null block pointer, reported from a station on 13730 kHz) or
+/// index an empty frame vector.
 ///
 /// Noise is the honest input here: a DRM signal fading out delivers exactly
 /// this, and the MSC has no CRC standing between it and these parsers.
@@ -332,23 +371,30 @@ fn the_xhe_aac_superframes_that_used_to_segfault() {
     // size that comes out is larger than the payload the parser is holding, and
     // the copy loop used to keep popping an empty deque.
     let mut far = vec![0x5au8; size];
-    far[0] = 0x10; // frame border count 1, bit reservoir level 0
+    (far[0], far[1]) = xhe_header_byte0(0x10); // border count 1, reservoir level 0
     far[size - 2] = 0xff; // frame border index 0xffd ...
     far[size - 1] = 0xd1; // ... and the count repeated as 1
     init_superframe(XHE, 0, size);
     assert_eq!(parse_superframe(XHE, 0, size, &far), -2, "far border");
 
+    // A corrupted header CRC is refused before the border count is believed.
+    let mut bad_crc = vec![0x5au8; size];
+    bad_crc[0] = 0x20;
+    bad_crc[1] = xhe_header_byte0(0x20).1 ^ 0xff;
+    init_superframe(XHE, 0, size);
+    assert_eq!(parse_superframe(XHE, 0, size, &bad_crc), -2, "header CRC");
+
     // No frame borders at all — legal, and the spec says so explicitly — but
     // the copy loop ran anyway and indexed an empty frame vector.
     let mut none = vec![0x5au8; size];
-    none[0] = 0x00;
+    (none[0], none[1]) = xhe_header_byte0(0x00);
     init_superframe(XHE, 0, size);
     assert_eq!(parse_superframe(XHE, 0, size, &none), 0, "no frame borders");
 
     // Fifteen frame borders need 30 bytes of directory, which does not fit in a
     // ten byte super frame: the offset of the directory used to wrap.
     let mut tiny = vec![0x5au8; 10];
-    tiny[0] = 0xf0;
+    (tiny[0], tiny[1]) = xhe_header_byte0(0xf0);
     init_superframe(XHE, 0, 10);
     assert_eq!(parse_superframe(XHE, 0, 10, &tiny), -2, "directory too large");
 }
@@ -374,20 +420,30 @@ fn a_well_formed_superframe_parses() {
     // `xhe_aac_frame_borders_are_counted_from_the_payload` for why those
     // numbers and not 100/100/94.
     let mut good = vec![0x5au8; size];
-    good[0] = 0x20; // frame border count 2, bit reservoir level 0
+    (good[0], good[1]) = xhe_header_byte0(0x20); // frame border count 2, bit reservoir level 0
     good[size - 4] = 0x0c; // index 202 = 0x0ca ...
     good[size - 3] = 0xa2; // ... then the count, 2
     good[size - 2] = 0x06; // index 102 = 0x066 ...
     good[size - 1] = 0x62; // ... then the count, 2
+    xhe_seal_frame(&mut good, 2, 102);
+    xhe_seal_frame(&mut good, 104, 100);
     init_superframe(XHE, 0, size);
-    assert_eq!(parse_superframe(XHE, 0, size, &good), 2, "two frame borders");
+    assert_eq!(
+        parse_superframe(XHE, 0, size, &good),
+        1,
+        "two frame borders; the first frame of a fresh parser is the tail before tune-in"
+    );
 
     // And the 92 bytes left over are carried: the next super frame declares one
-    // border at 102, which with the carry lands 194 bytes into the payload.
+    // border at 102, which with the carry lands 194 bytes into the payload. Its
+    // last two bytes are the frame CRC over 92 carried + 100 new payload bytes.
     let mut next = vec![0x5au8; size];
-    next[0] = 0x10; // frame border count 1
+    (next[0], next[1]) = xhe_header_byte0(0x10); // frame border count 1
     next[size - 2] = 0x06; // index 102 ...
     next[size - 1] = 0x61; // ... then the count, 1
+    let c = drm_crc(16, &[0x5a; 192]);
+    next[102] = (c >> 8) as u8;
+    next[103] = c as u8;
     assert_eq!(parse_superframe(XHE, 0, size, &next), 1, "carried payload");
 
     // AAC at 12 kHz in modes A-D: 5 audio frames, so 4 frame borders in 6 bytes
@@ -432,43 +488,69 @@ fn xhe_aac_frame_borders_are_counted_from_the_payload() {
 
     // 2 byte Header, 294 byte Payload, 4 byte Directory; borders at 102 and 202.
     let mut good = vec![0x5au8; size];
-    good[0] = 0x20; // frame border count 2, bit reservoir level 0
+    (good[0], good[1]) = xhe_header_byte0(0x20); // frame border count 2, bit reservoir level 0
     good[size - 4] = 0x0c; // index 202 = 0x0ca ...
     good[size - 3] = 0xa2; // ... then the count, 2
     good[size - 2] = 0x06; // index 102 = 0x066 ...
     good[size - 1] = 0x62; // ... then the count, 2
+    xhe_seal_frame(&mut good, 2, 102);
+    xhe_seal_frame(&mut good, 104, 100);
     init_superframe(XHE, 0, size);
     assert_eq!(
         parse_superframe_sizes(XHE, 0, size, &good),
-        vec![102, 100],
-        "the first frame runs from the start of the Payload to border 0, so it \
-         is 102 bytes - 100 is the two byte Header wrongly deducted"
+        vec![98],
+        "the second frame runs from border 102 to 202: 100 bytes less its 2-byte \
+         CRC; the first frame is the tail dropped at tune-in. A 2-byte Header \
+         deduction would cut both frames short"
     );
 
     // 294 - 202 = 92 bytes are carried, not 94. The next super frame has one
-    // border at 102, so its frame is 92 + 102 = 194 bytes; that figure is the
-    // same under either reading, because the carry absorbs the error - which is
-    // exactly how a two byte slip goes unnoticed on every frame after the first.
+    // border at 102, so its frame is 92 + 102 = 194 bytes including its CRC, or
+    // 192 after the CRC is stripped; that figure is the same under either
+    // reading, because the carry absorbs the error - which is exactly how a two
+    // byte slip goes unnoticed on every frame after the first.
     let mut next = vec![0x5au8; size];
-    next[0] = 0x10; // frame border count 1
+    (next[0], next[1]) = xhe_header_byte0(0x10); // frame border count 1
     next[size - 2] = 0x06; // index 102 ...
     next[size - 1] = 0x61; // ... then the count, 1
-    assert_eq!(parse_superframe_sizes(XHE, 0, size, &next), vec![194]);
+    let c = drm_crc(16, &[0x5a; 192]);
+    next[102] = (c >> 8) as u8;
+    next[103] = c as u8;
+    assert_eq!(parse_superframe_sizes(XHE, 0, size, &next), vec![192]);
 
     // A border at index 0 is now representable and must not be rejected: the
     // guards that used to reject it existed only to stop the subtraction
-    // wrapping an unsigned through zero.
+    // wrapping an unsigned through zero. The empty first frame is dropped as a
+    // tune-in tail, so the parser accepts the super frame and yields no frame.
     let mut zero = vec![0x5au8; size];
-    zero[0] = 0x10; // one border
+    (zero[0], zero[1]) = xhe_header_byte0(0x10); // one border
     zero[size - 2] = 0x00; // index 0 ...
     zero[size - 1] = 0x01; // ... then the count, 1
     init_superframe(XHE, 0, size);
-    assert_eq!(
-        parse_superframe_sizes(XHE, 0, size, &zero),
-        vec![0],
-        "a border at the very start of the payload is a zero length frame, not \
-         a rejection"
-    );
+    assert_eq!(parse_superframe(XHE, 0, size, &zero), 0);
+}
+
+/// The xHE-AAC frame content CRC is checked and stripped; a bad frame is left
+/// empty for the decoder to conceal instead of being decoded as data.
+#[test]
+fn xhe_aac_frame_crc_is_checked() {
+    const XHE: i32 = crate::sys::SDRX_DRM_SF_XHE_AAC as i32;
+    let size = 50usize;
+    let mut warm = vec![0x5au8; size];
+    (warm[0], warm[1]) = xhe_header_byte0(0x10);
+    // Directory: 12-bit border index 46 (0x02e), repeated count 1 -> 0x02e1.
+    warm[size - 2] = 0x02;
+    warm[size - 1] = 0xe1;
+    xhe_seal_frame(&mut warm, 2, 46);
+    init_superframe(XHE, 0, size);
+    assert_eq!(parse_superframe(XHE, 0, size, &warm), 0, "warm-up tail dropped");
+
+    let good = warm.clone();
+    assert_eq!(parse_superframe_sizes(XHE, 0, size, &good), vec![44], "44 data bytes");
+
+    let mut bad = warm.clone();
+    bad[47] ^= 0xff; // corrupt the frame's trailing CRC
+    assert_eq!(parse_superframe_sizes(XHE, 0, size, &bad), vec![0], "bad CRC clears the frame");
 }
 
 /// The AAC decoder is still faad2, and the xHE-AAC decoder is reported
