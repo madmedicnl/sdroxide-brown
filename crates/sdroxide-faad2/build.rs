@@ -1,4 +1,4 @@
-//! Builds faad2 for the DRM receiver: knik0's 2.11.2 from `vendor/faad2`, as it
+//! Builds faad2 for the DRM receiver: knik0's 2.11.4 from `vendor/faad2`, as it
 //! is, with `DRM_SUPPORT`.
 //!
 //! Stock sources with one patch, applied here at build time so `vendor/` stays
@@ -77,7 +77,7 @@ fn build(faad2: &Path) {
         .define("HAVE_STRINGS_H", "1")
         .define("HAVE_SYS_STAT_H", "1")
         .define("HAVE_SYS_TYPES_H", "1")
-        .define("PACKAGE_VERSION", "\"2.11.2\"")
+        .define("PACKAGE_VERSION", "\"2.11.4\"")
         .define("APPLY_DRC", None)
         .define("DRM_SUPPORT", None)
         .opt_level(2)

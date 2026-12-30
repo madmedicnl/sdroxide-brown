@@ -1,4 +1,4 @@
-//! faad2 for the DRM receiver: knik0's 2.11.2 as it is, compiled with
+//! faad2 for the DRM receiver: knik0's 2.11.4 as it is, compiled with
 //! `DRM_SUPPORT`.
 //!
 //! There is no Rust API. `sdroxide-drm` calls faad2 from Dream's C++, compiles

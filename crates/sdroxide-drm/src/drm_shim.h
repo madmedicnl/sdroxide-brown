@@ -118,7 +118,7 @@ void sdrx_drm_select_service(sdrx_drm*, int32_t service);
  * decoded yet. `qam` receives 4, 16 or 64. */
 int32_t sdrx_drm_constellation(sdrx_drm*, int32_t channel, float* out,
                                int32_t max_points, int32_t* qam);
-/* "faad2 2.11.2" or "" when no AAC decoder is present. */
+/* "faad2 2.11.4" or "" when no AAC decoder is present. */
 const char* sdrx_drm_codec_version(void);
 
 /* Why the last call failed, on this thread, or "" if none has. No call in this
