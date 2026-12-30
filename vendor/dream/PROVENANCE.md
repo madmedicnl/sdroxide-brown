@@ -27,7 +27,7 @@ built.
 ## What this links against
 
 `crates/sdroxide-drm` also builds **faad2** (`vendor/faad2`, a git submodule
-pinned to `2.11.2`, GPL-2.0-or-later) with `DRM_SUPPORT`, and links it directly.
+pinned to `2.11.4`, GPL-2.0-or-later) with `DRM_SUPPORT`, and links it directly.
 Dream normally `dlopen`s a `libfaad_drm` at runtime instead, which most systems
 do not have — leaving a receiver that acquires the signal, reads the service
 label, and plays silence. Building it in is what makes the feature work out of
@@ -213,6 +213,18 @@ why nothing noticed — `xhe_aac_frame_borders_are_counted_from_the_payload` in
 confirmed on air by several people at
 <https://sourceforge.net/p/drm/discussion/general/thread/01c6e64c3b/>; the
 argument above is the reason to believe them.
+
+**`src/MSC/xheaacsuperframe.{h,cpp}`**, again — header and frame CRC checks and
+sync-loss handling, from Dream #54 (the same release that carried our #51).
+
+The header's fixed 8-bit CRC is now checked, and a bad one resets the parser
+instead of trusting a damaged frame border count. Each audio frame's trailing
+16-bit content CRC (ETS 201 980 5.3.1.2) is verified and stripped; a frame that
+fails it is passed on empty so the decoder conceals it instead of decoding
+corruption. `synced` tracks whether the parser has a frame boundary; after
+`init` or a reset the first completed frame is the tail of a frame that started
+before we locked and is dropped. `getNumFrames()` reports the frames actually
+kept. Our earlier bounds, border arithmetic and payload cap are unchanged.
 
 **`src/sourcedecoders/AudioSourceDecoder.cpp`** — the super frame parser's
 lifetime, and the output block's bound.
